@@ -11,6 +11,13 @@ from users.auth import jwt_auth
 from users.models import User
 from users.permissions import can_manage_course, require_roles
 
+from django.test import TestCase
+from django.utils import timezone
+from users.security import create_access_token
+from catalog.models import (
+    Course, Lesson, Enrollment, Assignment, Submission
+)
+
 api = NinjaAPI(title="Simple LMS API", version="1.0")
 api.add_router("/auth/", auth_router)
 
@@ -471,3 +478,58 @@ def delete_enrollment(request, enrollment_id: int):
     enrollment = get_object_or_404(Enrollment, pk=enrollment_id)
     enrollment.delete()
     return 204, None
+
+class Modul8SecurityTest(TestCase):
+    def setUp(self):
+        def user(name, role):
+            return User.objects.create_user(
+                username=name, password="TestPass123!", role=role
+            )
+
+        self.a = user("dosen_a", "LECTURER")
+        self.b = user("dosen_b", "LECTURER")
+        self.s1 = user("student_a", "STUDENT")
+        self.s2 = user("student_b", "STUDENT")
+        self.course = Course.objects.create(
+            code="M8", title="Modul 8", lecturer=self.a
+        )
+        Enrollment.objects.create(student=self.s1, course=self.course)
+        self.lesson = Lesson.objects.create(
+            course=self.course, title="Lesson", content="Materi", order=1
+        )
+        self.task = Assignment.objects.create(
+            course=self.course, title="Tugas", deadline=timezone.now()
+        )
+        self.sub = Submission.objects.create(
+            assignment=self.task, student=self.s1, content="Jawaban"
+        )
+
+    def auth(self, user):
+        return {"HTTP_AUTHORIZATION": "Bearer " + create_access_token(user)}
+
+    def test_enroll_other(self):
+        r = self.client.post("/api/enrollments", data={
+            "student_id": self.s2.pk, "course_id": self.course.pk
+        }, content_type="application/json", **self.auth(self.s1))
+        self.assertEqual(r.status_code, 403)
+
+    def test_lesson_nonmember(self):
+        r = self.client.get(f"/api/lessons/{self.lesson.pk}",
+                            **self.auth(self.s2))
+        self.assertEqual(r.status_code, 403)
+
+    def test_assignment_other_lecturer(self):
+        r = self.client.patch(f"/api/assignments/{self.task.pk}",
+                              data={"title": "Baru"},
+                              content_type="application/json",
+                              **self.auth(self.b))
+        self.assertEqual(r.status_code, 403)
+
+    def test_student_cannot_grade(self):
+        r = self.client.patch(f"/api/submissions/{self.sub.pk}",
+                              data={"grade": 90},
+                              content_type="application/json",
+                              **self.auth(self.s1))
+        self.assertEqual(r.status_code, 403)
+        self.sub.refresh_from_db()
+        self.assertIsNone(self.sub.grade)
